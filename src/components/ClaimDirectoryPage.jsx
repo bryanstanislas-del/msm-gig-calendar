@@ -118,8 +118,13 @@ function DirectoryCard({ kind, row }) {
 export default function ClaimDirectoryPage() {
   const navigate = useNavigate();
   const [filterMode, setFilterMode] = useState('all'); // all | artists | venues
-  const [searchInput, setSearchInput] = useState('');
-  const [term, setTerm] = useState('');
+  // ?q= pre-fills the search (registration sends existing artists here).
+  const initialQuery = (() => {
+    try { return (new URLSearchParams(window.location.search).get('q') || '').slice(0, 100); }
+    catch { return ''; }
+  })();
+  const [searchInput, setSearchInput] = useState(initialQuery);
+  const [term, setTerm] = useState(initialQuery.trim());
 
   const [profilePage, setProfilePage] = useState(0);
   const [venuePage, setVenuePage] = useState(0);

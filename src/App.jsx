@@ -168,22 +168,49 @@ const followColumnFor = (entityType) => entityType === "venue" ? "venue_id" : "b
 import { fetchAllPages, FETCH_ALL_PAGE_SIZE } from './fetchAllPages.js';
 export { fetchAllPages, FETCH_ALL_PAGE_SIZE };
 
+// ── Account / profile resolution helpers ───────────────────────────
+// A profile or venue id must be a real UUID before any save is attempted:
+// a missing id used to reach PostgREST as the string "undefined".
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function isUuid(value) {
+  return typeof value === "string" && UUID_RE.test(value);
+}
+
+// Case- and whitespace-insensitive name key, matching how
+// handle_new_user() decides whether an artist name is already taken.
+export function normalizeEntityName(name) {
+  return String(name ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+// Signed-in account with no linked listing. Never editable: MainApp shows
+// the claim/help screen for it instead of EditProfile / EditVenue.
+export function pendingAccountProfile(user) {
+  return {
+    role: "band", band_name: "", profile_type: null, pending: true,
+    account_type: user?.user_metadata?.profile_type || null,
+  };
+}
+
+// Fields from the band/solo registration form that are saved onto the
+// trigger-created profile (band_name is set by the trigger itself).
+const REGISTRATION_DETAIL_FIELDS = [
+  "city","website","instagram","facebook","twitter","spotify","genre","phone","bio","photo_url",
+];
+
 // ── DB abstraction (mock or real) ──────────────────────────────────
 // Exported (in addition to the pure helpers above) so the pagination fix
 // in getApprovedGigs/getAllGigs/getGigCounts can be tested directly
 // against a mocked supabase client -- see dbPagination.test.js.
 export const DB = {
-  // PHASE 4 FIX: signUp now passes profile_type in the auth metadata so
+  // signUp passes profile_type + band_name in the auth metadata so
   // handle_new_user() knows which kind of account is being created.
-  // - band / solo_artist: handle_new_user() auto-creates the profiles row
-  //   (id auto-generated, user_id = auth user id). We then fill in the rest
-  //   of the registration fields with an UPDATE keyed on user_id (NOT id --
-  //   the old code upserted with id:user.id, which doesn't match the
-  //   trigger-created row's generated id and silently created a second,
-  //   orphaned, unlinked profile row on every signup).
-  // - venue / festival / promoter: handle_new_user() deliberately skips
-  //   profile creation for these types. Ownership is established later via
-  //   the claim_requests approval workflow (see submitNewEntityRequest).
+  // - venue / festival / promoter: no profile is created; ownership is
+  //   established via the claim_requests approval workflow.
+  // - band / solo_artist: handle_new_user() creates the profile (claimed,
+  // owned by the new account) only when the artist name is not already
+  // listed; otherwise the account is auth-only and the person is sent to
+  // the claim flow. This function never invents an editable profile: it
+  // returns the persisted row (with its real id), or a pending account.
   async signUp(email, password, profile, profileType = "band") {
     if (USE_MOCK) {
       const id = `user_${Date.now()}`;
@@ -197,29 +224,61 @@ export const DB = {
       options: { data: { band_name: profile.band_name, profile_type: profileType } }
     });
     if (error) throw new Error(error.message);
-    const user = data.user;
-    if (!user) throw new Error("Account created! Please sign in.");
+    const user = data?.user;
+    if (!user) throw new Error("We couldn't create your account. Please try again.");
 
     if (["venue", "festival", "promoter"].includes(profileType)) {
       // No profiles row exists yet for these types -- caller is responsible
       // for submitting a claim_requests entry (see submitNewEntityRequest).
-      return { user, profile: null };
+      return { user, profile: null, session: data.session || null };
     }
 
-    try {
-      const { data: slugData } = await supabase.rpc("generate_band_slug", { band_name: profile.band_name });
-      await supabase.from("profiles")
-        .update({ ...profile, band_slug: slugData, band_status: "active" })
-        .eq("user_id", user.id);
-    } catch(e) { console.warn("Profile update failed", e); }
+    // Email confirmation required: there is no session yet, so nothing can
+    // be read or saved as this user. The caller shows a confirm-your-email
+    // message; the profile (if created) is picked up at first sign-in.
+    if (!data.session) return { user, profile: null, needsConfirmation: true };
 
-    let fullProfile = { role:"band", profile_type: profileType, ...profile };
-    try {
-      const { data: profiles } = await supabase.from("profiles").select("*").eq("user_id", user.id);
-      if (profiles && profiles.length > 0) fullProfile = profiles[0];
-    } catch(e) { console.warn("Profile fetch failed", e); }
+    const { data: rows, error: readError } = await supabase
+      .from("profiles").select("*").eq("user_id", user.id);
+    if (readError) {
+      throw new Error(`Your account was created, but we couldn't load your profile (${readError.message}). Please sign in again.`);
+    }
+    if (!rows || rows.length === 0) {
+      return { user, profile: pendingAccountProfile(user), pending: true };
+    }
 
-    return { user, profile: fullProfile };
+    let saved = rows[0];
+    const details = {};
+    for (const key of REGISTRATION_DETAIL_FIELDS) {
+      const v = profile?.[key];
+      if (typeof v === "string" ? v.trim() !== "" : v != null) details[key] = v;
+    }
+    if (Object.keys(details).length > 0) {
+      try {
+        saved = await DB.updateProfile(saved.id, details);
+      } catch (e) {
+        throw new Error(`Your account and profile were created, but some details didn't save (${e.message}). Sign in and add them under MY PROFILE.`);
+      }
+    }
+    return { user, profile: saved };
+  },
+
+  // Existing band / solo_artist listings whose name matches exactly
+  // (case/whitespace-insensitive). Used before creating an account so an
+  // existing artist is sent to the claim flow instead. Lookup errors
+  // propagate: the caller must not create an account if this fails.
+  async findExistingArtist(name) {
+    if (USE_MOCK) return [];
+    const key = normalizeEntityName(name);
+    if (key.length < 2) return [];
+    const [bands, solos] = await Promise.all([
+      DB.searchEntities("band", name.trim()),
+      DB.searchEntities("solo_artist", name.trim()),
+    ]);
+    return [
+      ...(bands || []).map(r => ({ ...r, profile_type: "band" })),
+      ...(solos || []).map(r => ({ ...r, profile_type: "solo_artist" })),
+    ].filter(r => normalizeEntityName(r.name) === key);
   },
 
   // PHASE 4 FIX: was matching on profiles.id, which only ever equals the
@@ -247,38 +306,45 @@ export const DB = {
   // Tier 3 is new: previously a manager (as opposed to the literal owner)
   // had no representation here at all, even though RLS has always
   // permitted their updates -- they simply had no way to reach the row.
+  // Every lookup checks its error: a permission or network failure is
+  // surfaced to the caller, never mistaken for "no profile".
   async buildAuthFromSession(session) {
     const user = session.user;
-    let profile = { role:"band", band_name:"", profile_type:null, pending:true };
-    try {
-      const { data: profiles } = await supabase.from("profiles").select("*").eq("user_id", user.id);
-      if (profiles && profiles.length > 0) {
-        profile = profiles[0];
+    const token = session?.access_token;
+    const fail = (what, error) => {
+      throw new Error(`We couldn't load your ${what} (${error.message}). Please refresh the page or sign in again.`);
+    };
+    const asVenueProfile = (v) => ({ ...v, profile_type: "venue", band_name: v.name, role: "band" });
+
+    const { data: profiles, error: profileError } = await supabase.from("profiles").select("*").eq("user_id", user.id);
+    if (profileError) fail("profile", profileError);
+    if (profiles && profiles.length > 0) return { user, profile: profiles[0], token };
+
+    const { data: venues, error: venueError } = await supabase.from("venues").select("*").eq("user_id", user.id);
+    if (venueError) fail("venue", venueError);
+    if (venues && venues.length > 0) return { user, profile: asVenueProfile(venues[0]), token };
+
+    const { data: managerRoles, error: roleError } = await supabase
+      .from("user_roles")
+      .select("managed_entity_type, managed_entity_id")
+      .eq("user_id", user.id)
+      .like("role", "%_manager")
+      .limit(1);
+    if (roleError) fail("account roles", roleError);
+    if (managerRoles && managerRoles.length > 0) {
+      const { managed_entity_type, managed_entity_id } = managerRoles[0];
+      if (managed_entity_type === "venue") {
+        const { data: managedVenue, error } = await supabase.from("venues").select("*").eq("id", managed_entity_id).maybeSingle();
+        if (error) fail("managed venue", error);
+        if (managedVenue) return { user, profile: asVenueProfile(managedVenue), token };
       } else {
-        const { data: venues } = await supabase.from("venues").select("*").eq("user_id", user.id);
-        if (venues && venues.length > 0) {
-          profile = { ...venues[0], profile_type: "venue", band_name: venues[0].name, role: "band" };
-        } else {
-          const { data: managerRoles } = await supabase
-            .from("user_roles")
-            .select("managed_entity_type, managed_entity_id")
-            .eq("user_id", user.id)
-            .like("role", "%_manager")
-            .limit(1);
-          if (managerRoles && managerRoles.length > 0) {
-            const { managed_entity_type, managed_entity_id } = managerRoles[0];
-            if (managed_entity_type === "venue") {
-              const { data: managedVenue } = await supabase.from("venues").select("*").eq("id", managed_entity_id).single();
-              if (managedVenue) profile = { ...managedVenue, profile_type: "venue", band_name: managedVenue.name, role: "band" };
-            } else {
-              const { data: managedProfile } = await supabase.from("profiles").select("*").eq("id", managed_entity_id).single();
-              if (managedProfile) profile = managedProfile;
-            }
-          }
-        }
+        const { data: managedProfile, error } = await supabase.from("profiles").select("*").eq("id", managed_entity_id).maybeSingle();
+        if (error) fail("managed profile", error);
+        if (managedProfile) return { user, profile: managedProfile, token };
       }
-    } catch(e) { console.warn("Profile fetch failed", e); }
-    return { user, profile, token: session?.access_token };
+    }
+
+    return { user, profile: pendingAccountProfile(user), token };
   },
 
   async signIn(email, password) {
@@ -328,6 +394,9 @@ export const DB = {
   // restricting this allow-list cannot break anything admin-side.
   async updateProfile(profileId, updates) {
     if (USE_MOCK) return updates;
+    if (!isUuid(profileId)) {
+      throw new Error("This account isn't linked to a profile yet, so there's nothing to save. Claim your listing or contact MSM for help.");
+    }
     const allowedFields = [
       "band_name","city","genre","primary_genre","secondary_genre","tertiary_genre",
       "formation_year","bio","photo_url","website","spotify","instagram","facebook",
@@ -755,6 +824,7 @@ export const DB = {
   // access is never affected by the self-service allow-list.
   async updateVenue(venueId, updates) {
     if (USE_MOCK) return updates;
+    if (!isUuid(venueId)) throw new Error("Update failed — no venue selected.");
     const { data, error } = await supabase
       .from("venues")
       .update(updates)
@@ -774,6 +844,9 @@ export const DB = {
   // scoped manager (the same fix applied to updateProfile).
   async updateVenueSelfService(venueId, updates) {
     if (USE_MOCK) return updates;
+    if (!isUuid(venueId)) {
+      throw new Error("This account isn't linked to a venue yet, so there's nothing to save. Claim your listing or contact MSM for help.");
+    }
     const allowedFields = [
       "name","city","description","address","postcode","capacity",
       "contact_email","phone","website","facebook","instagram","twitter",
@@ -1362,6 +1435,8 @@ async function recordGigNotificationEvents(gig, eventType) {
 // functions, so one value covers all three. Falls back to the correct
 // canonical domain if the env var isn't set.
 const BASE_URL = import.meta.env.VITE_BASE_URL || "https://calendar.musicscenemagazine.co.uk";
+// MSM Festival Hub: a separate static site, linked from the nav tabs (same tab).
+const FESTIVAL_HUB_URL = "https://festivals.musicscenemagazine.co.uk/";
 
 // Shared fallback share image, used wherever a profile/gig has no photo of
 // its own -- matches the same URL api/og.js and api/gig.js already use.
@@ -2295,6 +2370,27 @@ function FollowBandPanel({ bandProfileId, bandName, entityType = "band" }) {
   return <FollowPanel entityType={entityType} entityId={bandProfileId} entityName={bandName} />;
 }
 
+// Band / solo registration decision, shared by AuthPanel and its tests.
+// An artist that is already listed is claimed, never re-registered: the
+// lookup runs BEFORE any account is created, and if it can't run no
+// account is created either. Outcomes:
+//   lookup_failed | existing (no account created) | confirm (email
+//   confirmation pending) | pending (account, no linked profile) |
+//   created (persisted profile with a real id)
+export async function registerArtistAccount({ db, email, password, reg, profileType }) {
+  let matches;
+  try {
+    matches = await db.findExistingArtist(reg.band_name);
+  } catch (error) {
+    return { kind: "lookup_failed", error };
+  }
+  if (matches && matches.length > 0) return { kind: "existing", match: matches[0] };
+  const result = await db.signUp(email, password, reg, profileType);
+  if (result.needsConfirmation) return { kind: "confirm", result };
+  if (result.profile?.pending || !isUuid(result.profile?.id)) return { kind: "pending", result };
+  return { kind: "created", result };
+}
+
 // ════════════════════════════════════════════════════════════════════
 //  AUTH PANEL
 // ════════════════════════════════════════════════════════════════════
@@ -2327,12 +2423,19 @@ function AuthPanel({ onAuth, onBack }) {
   // PHASE 4: newsletter opt-in -- unticked by default, applies to all registration paths
   const [newsletterOptIn, setNewsletterOptIn] = useState(false);
 
+  // Band/solo registration outcomes that must not open an editor:
+  // an existing listing with this name (claim it instead -- no account is
+  // created), or an account that still needs its email confirming.
+  const [existingArtist, setExistingArtist] = useState(null);
+  const [confirmationEmail, setConfirmationEmail] = useState(null);
+
   const isNewEntityType = ["venue", "festival", "promoter"].includes(regType);
 
   const setR = k => e => setReg(r=>({...r,[k]:e.target.value}));
 
   const resetRegisterExtras = () => {
     setSearchResults([]); setSearchDone(false); setEntitySubmitted(false);
+    setExistingArtist(null); setConfirmationEmail(null);
   };
 
   const runEntitySearch = async () => {
@@ -2377,7 +2480,17 @@ function AuthPanel({ onAuth, onBack }) {
         if (!regEmail.trim())      { setErr("Email is required"); setLoading(false); return; }
         if (regPass.length < 6)    { setErr("Password must be at least 6 characters"); setLoading(false); return; }
         if (regPass !== regPass2)  { setErr("Passwords don't match"); setLoading(false); return; }
-        const result = await DB.signUp(regEmail, regPass, reg, regType);
+
+        const outcome = await registerArtistAccount({ db: DB, email: regEmail, password: regPass, reg, profileType: regType });
+        if (outcome.kind === "lookup_failed") {
+          setErr("We couldn't check whether this artist is already listed, so no account has been created. Please try again in a moment.");
+          return;
+        }
+        if (outcome.kind === "existing") {
+          setExistingArtist(outcome.match);
+          return;
+        }
+        const result = outcome.result;
         // Send registration notification to MSM
         try {
           await fetch("/api/notify", {
@@ -2398,6 +2511,12 @@ function AuthPanel({ onAuth, onBack }) {
             }),
           });
         } catch(e) { console.warn("Registration notification failed:", e); }
+        if (result.needsConfirmation) {
+          // No session yet: newsletter consent needs a signed-in account, so
+          // it is not recorded here; the person can opt in after signing in.
+          setConfirmationEmail(regEmail);
+          return;
+        }
         if (newsletterOptIn) {
           try { await DB.recordNewsletterOptIn(regEmail, "registration", result.profile?.id || null); }
           catch(e) { console.warn("Newsletter opt-in failed:", e); }
@@ -2456,7 +2575,34 @@ function AuthPanel({ onAuth, onBack }) {
                 ]}
               />
 
-              {entitySubmitted ? (
+              {existingArtist ? (
+                <div style={{ padding:16, background:"rgba(244,162,97,0.08)", border:`1px solid ${C.amber}`, borderRadius:6 }}>
+                  <div style={{ color:C.amber, fontSize:14, fontFamily:F.display, letterSpacing:1, marginBottom:6 }}>ALREADY ON THE GIG CALENDAR</div>
+                  <div style={{ fontSize:13, color:"#ccc", lineHeight:1.6, marginBottom:12 }}>
+                    <strong style={{ color:"#fff" }}>{existingArtist.name}</strong>{existingArtist.city ? ` (${existingArtist.city})` : ""} already has a listing.
+                    To manage it, claim the existing listing: MSM verifies the claim and links it to your account.
+                    No new account has been created.
+                  </div>
+                  <div style={{ display:"flex", gap:10, flexWrap:"wrap" }}>
+                    <a href={`/claim?q=${encodeURIComponent(existingArtist.name)}`}
+                      style={{ background:C.red, color:"#fff", textDecoration:"none", fontFamily:F.display, letterSpacing:2, fontSize:13, borderRadius:5, padding:"10px 16px" }}>
+                      CLAIM THIS LISTING →
+                    </a>
+                    <button onClick={()=>{ setExistingArtist(null); setErr(""); }}
+                      style={{ background:"none", border:`1px solid ${C.border}`, color:C.muted, cursor:"pointer", fontFamily:F.display, letterSpacing:2, fontSize:12, borderRadius:5, padding:"10px 16px" }}>
+                      NOT US — CHANGE NAME
+                    </button>
+                  </div>
+                </div>
+              ) : confirmationEmail ? (
+                <div style={{ padding:16, background:"rgba(46,196,140,0.08)", border:`1px solid ${C.green}`, borderRadius:6 }}>
+                  <div style={{ color:C.green, fontSize:14, fontFamily:F.display, letterSpacing:1, marginBottom:6 }}>✓ CHECK YOUR EMAIL</div>
+                  <div style={{ fontSize:13, color:"#ccc", lineHeight:1.6 }}>
+                    We've sent a confirmation link to <strong style={{ color:"#fff" }}>{confirmationEmail}</strong>.
+                    Confirm your email, then sign in here to finish setting up your profile.
+                  </div>
+                </div>
+              ) : entitySubmitted ? (
                 <div style={{ padding:16, background:"rgba(46,196,140,0.08)", border:`1px solid ${C.green}`, borderRadius:6 }}>
                   <div style={{ color:C.green, fontSize:14, fontFamily:F.display, letterSpacing:1, marginBottom:6 }}>✓ REQUEST SUBMITTED</div>
                   <div style={{ fontSize:13, color:"#ccc", lineHeight:1.6 }}>
@@ -2526,6 +2672,10 @@ function AuthPanel({ onAuth, onBack }) {
                   <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
                     <div style={{ gridColumn:"1/-1" }}>
                       <Input label="BAND / ARTIST NAME" value={reg.band_name} onChange={setR("band_name")} required />
+                      <div style={{ fontSize:12, color:C.muted, marginTop:6 }}>
+                        Already listed on the Gig Calendar?{" "}
+                        <a href="/claim" style={{ color:C.red }}>Claim an existing profile</a> instead of registering a new one.
+                      </div>
                     </div>
                     <Input label="EMAIL ADDRESS" type="email" value={regEmail} onChange={e=>setRegEmail(e.target.value)} required />
                     <Select label="MAIN GENRE" value={reg.genre} onChange={setR("genre")} options={GENRES} />
@@ -2568,7 +2718,7 @@ function AuthPanel({ onAuth, onBack }) {
               )}
 
               {/* PHASE 4: newsletter opt-in -- shown for every registration path, unticked by default */}
-              {!entitySubmitted && (
+              {!entitySubmitted && !existingArtist && !confirmationEmail && (
                 <div style={{ display:"flex", alignItems:"flex-start", gap:8, marginTop:6, paddingTop:10, borderTop:`1px solid ${C.border}` }}>
                   <input type="checkbox" id="msm-newsletter-optin" checked={newsletterOptIn}
                     onChange={e=>setNewsletterOptIn(e.target.checked)}
@@ -2583,7 +2733,7 @@ function AuthPanel({ onAuth, onBack }) {
 
           {err && <div style={{ color:C.red, fontSize:12, marginTop:12 }}>{err}</div>}
 
-          {!entitySubmitted && (
+          {!entitySubmitted && !(mode === "register" && (existingArtist || confirmationEmail)) && (
             <Btn onClick={submit} disabled={loading} style={{ width:"100%", marginTop:20, padding:"13px" }}>
               {loading ? "PLEASE WAIT..." : mode==="login" ? "SIGN IN →" : isNewEntityType ? "SUBMIT REQUEST →" : "CREATE ACCOUNT →"}
             </Btn>
@@ -4610,6 +4760,50 @@ function PhotoUpload({ userId, currentUrl, onUploaded }) {
 // ════════════════════════════════════════════════════════════════════
 //  EDIT PROFILE
 // ════════════════════════════════════════════════════════════════════
+// Shown under MY PROFILE when a signed-in account has no linked listing.
+// Never offers an editor: ownership of an existing listing is only ever
+// granted through the reviewed claim flow.
+export function PendingAccountPanel({ user, profile }) {
+  const type = profile?.account_type || user?.user_metadata?.profile_type || null;
+  const isFan = type === "fan";
+  const isRequestType = ["venue", "festival", "promoter"].includes(type);
+  const name = user?.user_metadata?.band_name;
+  return (
+    <div style={{ maxWidth:640 }}>
+      <div style={{ background:C.surface, border:`1px solid ${C.border}`, borderTop:`3px solid ${C.amber}`, borderRadius:8, padding:24 }}>
+        <div style={{ fontFamily:F.display, fontSize:20, letterSpacing:2, color:"#fff", marginBottom:10 }}>
+          {isFan ? "FAN ACCOUNT" : "NO LISTING LINKED TO THIS ACCOUNT YET"}
+        </div>
+        <div style={{ fontSize:14, color:"#ccc", lineHeight:1.7 }}>
+          You're signed in{user?.email ? <> as <strong style={{ color:"#fff" }}>{user.email}</strong></> : null}.{" "}
+          {isFan
+            ? "Fan accounts can follow artists, venues and festivals and manage notifications. To manage an artist or venue listing, claim it below."
+            : isRequestType
+              ? `Your ${type} registration${name ? ` for ${name}` : ""} is waiting for review by MSM. Once it's approved, your listing will appear here.`
+              : `This account isn't linked to an artist listing${name ? ` for ${name}` : ""} yet, so there's nothing to edit here.`}
+        </div>
+        {!isRequestType && (
+          <div style={{ fontSize:14, color:"#ccc", lineHeight:1.7, marginTop:12 }}>
+            If your band or artist is already on the Gig Calendar, claim the listing: MSM verifies the claim and links it to this account.
+          </div>
+        )}
+        <div style={{ display:"flex", gap:10, flexWrap:"wrap", marginTop:18 }}>
+          {!isRequestType && (
+            <a href={name ? `/claim?q=${encodeURIComponent(name)}` : "/claim"}
+              style={{ background:C.red, color:"#fff", textDecoration:"none", fontFamily:F.display, letterSpacing:2, fontSize:13, borderRadius:5, padding:"10px 16px" }}>
+              CLAIM AN EXISTING PROFILE →
+            </a>
+          )}
+          <a href="mailto:submissions@musicscenemagazine.co.uk?subject=Gig%20Calendar%20account%20help"
+            style={{ border:`1px solid ${C.border}`, color:C.muted, textDecoration:"none", fontFamily:F.display, letterSpacing:2, fontSize:13, borderRadius:5, padding:"10px 16px" }}>
+            CONTACT MSM FOR HELP
+          </a>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function EditProfile({ user, profile, onSaved }) {
   const [form, setForm] = useState({
     band_name:           profile?.band_name           || "",
@@ -9254,7 +9448,7 @@ export const GLOBAL_CSS = `
     .msm-slogan { display:none !important; }
     .msm-gig-counter { margin-left:0 !important; }
     .msm-nav { padding:0 8px !important; gap:3px !important; overflow-x:auto; }
-    .msm-nav button { padding:14px 12px !important; font-size:13px !important; font-weight:600 !important; white-space:nowrap; }
+    .msm-nav button, .msm-nav a { padding:14px 12px !important; font-size:13px !important; font-weight:600 !important; white-space:nowrap; }
     .msm-main { padding:16px 10px !important; }
     .msm-filters { flex-direction:column !important; gap:8px !important; padding:12px !important; }
     .msm-filters > div { flex:unset !important; width:100% !important; }
@@ -9762,6 +9956,7 @@ function NotificationPreferencesPage({ userId, onBack }) {
 
 function MainApp() {
   const [auth,    setAuth]    = useState(null); // { user, profile, token }
+  const [authLoadError, setAuthLoadError] = useState(""); // session found but account couldn't be resolved
   const [gigs,    setGigs]    = useState([]);
   const [allGigs, setAllGigs] = useState([]);   // admin only
   // True DB counts (never array.length) for "GIGS LIVE" and admin's
@@ -9810,11 +10005,23 @@ function MainApp() {
     if (USE_MOCK) return;
     let active = true;
 
+    // A session whose account can't be resolved (permission / network
+    // failure) is not treated as signed in: nothing editable is shown, and
+    // the reason is displayed instead of failing silently.
+    const restore = async (session) => {
+      try {
+        const result = await DB.buildAuthFromSession(session);
+        if (active) { setAuth(result); setAuthLoadError(""); }
+      } catch (e) {
+        console.warn("Session restore failed", e);
+        if (active) { setAuth(null); setAuthLoadError(e.message || "We couldn't load your account."); }
+      }
+    };
+
     // 1) Explicit check on startup, per Supabase's recommended pattern.
     supabase.auth.getSession().then(async ({ data, error }) => {
       if (!active || error || !data.session) return;
-      const result = await DB.buildAuthFromSession(data.session);
-      if (active) setAuth(result);
+      await restore(data.session);
     });
 
     // 2) Keep auth state synchronized with Supabase's own auth state
@@ -9826,9 +10033,9 @@ function MainApp() {
       if (!active) return;
       if (event === "SIGNED_OUT") {
         setAuth(null);
+        setAuthLoadError("");
       } else if ((event === "INITIAL_SESSION" || event === "SIGNED_IN") && session) {
-        const result = await DB.buildAuthFromSession(session);
-        if (active) setAuth(result);
+        await restore(session);
       }
     });
 
@@ -9894,7 +10101,12 @@ function MainApp() {
     setClaims(freshClaims);
   }, [auth]);
 
-  const handleAuth = (result) => { setAuth(result); setTab(result.profile?.role === "admin" ? "dashboard" : "submit"); };
+  // Accounts with no linked listing land on the claim/help screen.
+  const handleAuth = (result) => {
+    setAuth(result);
+    setAuthLoadError("");
+    setTab(result.profile?.role === "admin" ? "dashboard" : result.profile?.pending ? "profile" : "submit");
+  };
   const handleSignOut = async () => { 
     try { await DB.signOut(); } catch(e) { console.warn("Sign out error", e); }
     setAuth(null); 
@@ -10014,12 +10226,24 @@ function MainApp() {
       {/* ── Nav tabs ── */}
       <div className="msm-nav" style={{ background:"#0a0a0a", borderBottom:`1px solid ${C.border}`, padding:"0 28px", display:"flex", gap:4, overflowX:"auto", whiteSpace:"nowrap" }}>
         {tabDef.map(({ id, label }) => (
-          <button key={id} data-tab={id} onClick={()=>setTab(id)} style={navTabStyle(id)}>{label}</button>
+          <React.Fragment key={id}>
+            <button data-tab={id} onClick={()=>setTab(id)} style={navTabStyle(id)}>{label}</button>
+            {/* Right after the browse tabs, so it is on screen on mobile too. */}
+            {id === "list" && <a href={FESTIVAL_HUB_URL} style={{ ...navTabStyle(null), display:"inline-block", lineHeight:"normal", textDecoration:"none" }}>FESTIVAL HUB</a>}
+          </React.Fragment>
         ))}
       </div>
 
       {/* ── Main ── */}
       <div className="msm-main" style={{ width:"100%", padding:"32px 48px" }}>
+
+        {authLoadError && (
+          <div role="alert" style={{ marginBottom:20, padding:14, background:"rgba(230,57,70,0.08)", border:`1px solid ${C.red}`, borderRadius:6, fontSize:13, color:"#ccc", lineHeight:1.6 }}>
+            <strong style={{ color:C.red, fontFamily:F.display, letterSpacing:1 }}>WE COULDN'T LOAD YOUR ACCOUNT. </strong>
+            {authLoadError} If this keeps happening, email{" "}
+            <a href="mailto:submissions@musicscenemagazine.co.uk" style={{ color:C.red }}>submissions@musicscenemagazine.co.uk</a>.
+          </div>
+        )}
 
         {/* STATS */}
         {tab==="stats" && (
@@ -10119,12 +10343,15 @@ function MainApp() {
             owner and no manager role never resolves to profile_type
             "venue" at all, so there's nothing extra to gate here -- the
             auth-resolution step already handles it. */}
-        {tab==="profile" && auth && auth.profile?.profile_type === "venue" && (
+        {tab==="profile" && auth && (auth.profile?.pending || !isUuid(auth.profile?.id)) && (
+          <PendingAccountPanel user={auth.user} profile={auth.profile} />
+        )}
+        {tab==="profile" && auth && !auth.profile?.pending && isUuid(auth.profile?.id) && auth.profile?.profile_type === "venue" && (
           <EditVenue user={auth.user} profile={auth.profile} onSaved={(updatedProfile)=>{
             setAuth(a => ({ ...a, profile: updatedProfile }));
           }} />
         )}
-        {tab==="profile" && auth && auth.profile?.profile_type !== "venue" && (
+        {tab==="profile" && auth && !auth.profile?.pending && isUuid(auth.profile?.id) && auth.profile?.profile_type !== "venue" && (
           <EditProfile user={auth.user} profile={auth.profile} onSaved={(updatedProfile)=>{
             setAuth(a => ({ ...a, profile: updatedProfile }));
           }} />
