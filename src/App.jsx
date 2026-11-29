@@ -2370,6 +2370,49 @@ function FollowBandPanel({ bandProfileId, bandName, entityType = "band" }) {
   return <FollowPanel entityType={entityType} entityId={bandProfileId} entityName={bandName} />;
 }
 
+// Registration newsletter choice. Tri-state: null (unanswered), true (Yes),
+// false (No). Optional -- never blocks account creation -- and only an
+// explicit Yes may record consent.
+export const NEWSLETTER_CHOICES = [
+  { value: true,  label: "Yes", id: "msm-newsletter-yes" },
+  { value: false, label: "No",  id: "msm-newsletter-no" },
+];
+export function shouldRecordNewsletterConsent(choice) {
+  return choice === true;
+}
+export function NewsletterChoice({ value, onChange }) {
+  return (
+    <fieldset aria-describedby="msm-newsletter-help"
+      style={{ border:`1px solid ${C.borderStrong}`, borderRadius:6, padding:"14px 16px 16px", margin:"8px 0 0", minWidth:0 }}>
+      <legend style={{ fontFamily:F.display, fontSize:16, letterSpacing:1, color:C.white, padding:"0 6px", lineHeight:1.3 }}>
+        Receive the MSM newsletter with gigs, new music and opportunities?
+      </legend>
+      <div style={{ display:"flex", gap:12, flexWrap:"wrap", marginTop:6 }}>
+        {NEWSLETTER_CHOICES.map(option => {
+          const selected = value === option.value;
+          return (
+            <label key={option.id} htmlFor={option.id}
+              style={{ flex:"1 1 120px", display:"flex", alignItems:"center", gap:10, padding:"12px 14px",
+                border:`2px solid ${selected ? C.red : C.borderStrong}`, borderRadius:6, cursor:"pointer",
+                background: selected ? C.redDim : "transparent",
+                fontFamily:F.display, fontSize:18, letterSpacing:2, color:C.white }}>
+              <input type="radio" id={option.id} name="msm-newsletter-choice"
+                value={option.value ? "yes" : "no"}
+                checked={value === option.value}
+                onChange={() => onChange(option.value)}
+                style={{ width:18, height:18, margin:0, accentColor:C.red, cursor:"pointer" }} />
+              {option.label}
+            </label>
+          );
+        })}
+      </div>
+      <div id="msm-newsletter-help" style={{ fontSize:12, color:C.muted, lineHeight:1.5, marginTop:10 }}>
+        Optional. Choose Yes to receive emails from Music Scene Magazine. You can unsubscribe at any time.
+      </div>
+    </fieldset>
+  );
+}
+
 // Band / solo registration decision, shared by AuthPanel and its tests.
 // An artist that is already listed is claimed, never re-registered: the
 // lookup runs BEFORE any account is created, and if it can't run no
@@ -2420,8 +2463,9 @@ function AuthPanel({ onAuth, onBack }) {
   const [searchDone, setSearchDone] = useState(false);
   const [entitySubmitted, setEntitySubmitted] = useState(false);
 
-  // PHASE 4: newsletter opt-in -- unticked by default, applies to all registration paths
-  const [newsletterOptIn, setNewsletterOptIn] = useState(false);
+  // Newsletter choice, all registration paths: null = unanswered, true = Yes,
+  // false = No. Optional; only an explicit Yes records consent.
+  const [newsletterOptIn, setNewsletterOptIn] = useState(null);
 
   // Band/solo registration outcomes that must not open an editor:
   // an existing listing with this name (claim it instead -- no account is
@@ -2470,7 +2514,7 @@ function AuthPanel({ onAuth, onBack }) {
           proposedCity:     entityCity,
           message:           entityMessage,
         });
-        if (newsletterOptIn) {
+        if (shouldRecordNewsletterConsent(newsletterOptIn)) {
           try { await DB.recordNewsletterOptIn(regEmail, "registration", null); }
           catch(e) { console.warn("Newsletter opt-in failed:", e); }
         }
@@ -2517,7 +2561,7 @@ function AuthPanel({ onAuth, onBack }) {
           setConfirmationEmail(regEmail);
           return;
         }
-        if (newsletterOptIn) {
+        if (shouldRecordNewsletterConsent(newsletterOptIn)) {
           try { await DB.recordNewsletterOptIn(regEmail, "registration", result.profile?.id || null); }
           catch(e) { console.warn("Newsletter opt-in failed:", e); }
         }
@@ -2717,16 +2761,9 @@ function AuthPanel({ onAuth, onBack }) {
                 </>
               )}
 
-              {/* PHASE 4: newsletter opt-in -- shown for every registration path, unticked by default */}
+              {/* Newsletter choice -- every registration path; neither option pre-selected */}
               {!entitySubmitted && !existingArtist && !confirmationEmail && (
-                <div style={{ display:"flex", alignItems:"flex-start", gap:8, marginTop:6, paddingTop:10, borderTop:`1px solid ${C.border}` }}>
-                  <input type="checkbox" id="msm-newsletter-optin" checked={newsletterOptIn}
-                    onChange={e=>setNewsletterOptIn(e.target.checked)}
-                    style={{ marginTop:3, cursor:"pointer" }} />
-                  <label htmlFor="msm-newsletter-optin" style={{ fontSize:12, color:C.muted, lineHeight:1.5, cursor:"pointer" }}>
-                    Add my email to the MSM newsletter so I can hear about gigs, features and opportunities.
-                  </label>
-                </div>
+                <NewsletterChoice value={newsletterOptIn} onChange={setNewsletterOptIn} />
               )}
             </div>
           )}
