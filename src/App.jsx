@@ -9223,33 +9223,55 @@ function AdminBackups({ bands, allGigs, venues, currentUser }) {
 
   const exportEverything = async () => {
     setExporting("all");
-    // FIX 1: Use profile_type filter (not role) for accurate backup counts
-    const { data: profiles } = await supabase.from("profiles").select("*").eq("profile_type","band");
-    const bandsWithRel  = allGigs.filter(g=>g.band_profile_id).length;
-    const venuesWithRel = allGigs.filter(g=>g.venue_id).length;
-    const backup = {
-      backup_version: "1.0",
-      exported_at:    nowISO(),
-      platform:       "Music Scene Magazine",
-      type:           "full",
-      meta: {
-        total_bands:        bands.length,
-        total_gigs:         allGigs.length,
-        total_venues:       venues.length,
-        total_profiles:     profiles?.length || 0,
-        band_photos:        storageStats?.bandPhotos || 0,
-        gigs_with_band_id:  bandsWithRel,
-        gigs_with_venue_id: venuesWithRel,
-      },
-      bands,
-      gigs:     allGigs,
-      venues,
-      profiles: profiles || [],
-    };
-    const fn = `MSM-Full-Backup-${fileTS()}.json`;
-    downloadJSON(backup, fn);
-    await logBackup("full", fn, backup.meta);
-    setExporting("");
+    try {
+      // All profile types are required for recovery, not just bands.
+      // Paginate in stable primary-key order and fail closed on errors.
+      const { count: expectedProfiles, error: countError } = await supabase
+        .from("profiles").select("id", { count: "exact", head: true });
+      if (countError || expectedProfiles == null) {
+        throw new Error(countError?.message || "Unable to verify profile count");
+      }
+      const profiles = await fetchAllPages((from, to) =>
+        supabase.from("profiles").select("*").order("id").range(from, to)
+      );
+      if (profiles.length !== expectedProfiles || new Set(profiles.map(p => p.id)).size !== expectedProfiles) {
+        throw new Error("Profile export count mismatch. Please retry.");
+      }
+      const bandsWithRel = allGigs.filter(g => g.band_profile_id).length;
+      const venuesWithRel = allGigs.filter(g => g.venue_id).length;
+      const backup = {
+        backup_version: "1.1",
+        exported_at: nowISO(),
+        platform: "Music Scene Magazine",
+        type: "full",
+        meta: {
+          total_bands: bands.length,
+          total_gigs: allGigs.length,
+          total_venues: venues.length,
+          total_profiles: profiles.length,
+          profile_types: profiles.reduce((counts, p) => {
+            const key = p.profile_type || "unspecified";
+            counts[key] = (counts[key] || 0) + 1;
+            return counts;
+          }, Object.create(null)),
+          band_photos: storageStats?.bandPhotos || 0,
+          photo_files_included: false,
+          gigs_with_band_id: bandsWithRel,
+          gigs_with_venue_id: venuesWithRel,
+        },
+        bands,
+        gigs: allGigs,
+        venues,
+        profiles,
+      };
+      const fn = `MSM-Full-Backup-${fileTS()}.json`;
+      downloadJSON(backup, fn);
+      await logBackup("full", fn, backup.meta);
+    } catch (error) {
+      alert("Backup could not be completed: " + (error?.message || String(error)));
+    } finally {
+      setExporting("");
+    }
   };
 
   const h = health();
@@ -9340,14 +9362,14 @@ function AdminBackups({ bands, allGigs, venues, currentUser }) {
           <div style={{ flex:1 }}>
             <div style={{ fontFamily:F.display, fontSize:22, color:C.white, letterSpacing:2, marginBottom:6 }}>FULL PLATFORM BACKUP</div>
             <div style={{ fontSize:13, color:C.muted, marginBottom:12 }}>
-              Single JSON file — all bands, gigs, venues, profiles, relationships and metadata.
+              JSON export of bands, gigs, venues and all profile types, with relationship IDs and metadata. Other database tables and photo files require a separate backup.
             </div>
             {/* Coverage summary */}
             <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:4, fontSize:12, color:"#aaa" }}>
               <span>✓ {bands.length} Bands</span>
               <span>✓ {allGigs.length} Gigs</span>
               <span>✓ {venues.length} Venues</span>
-              <span>✓ {storageStats?.bandPhotos || 0} Band Photos</span>
+              <span>{storageStats?.bandPhotos || 0} Band Photos (count only)</span>
               <span>✓ {allGigs.filter(g=>g.band_profile_id).length} Band/Gig Links</span>
               <span>✓ {allGigs.filter(g=>g.venue_id).length} Venue/Gig Links</span>
             </div>
